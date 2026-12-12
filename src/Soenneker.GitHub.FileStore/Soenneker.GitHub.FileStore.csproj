@@ -47,7 +47,7 @@
     
     <ItemGroup>
       <PackageReference Include="Soenneker.Extensions.Arrays.Bytes" Version="11.0.85" />
-      <PackageReference Include="Soenneker.GitHub.ClientUtil" Version="11.0.857" />
-      <PackageReference Include="Soenneker.Utils.File" Version="11.0.2384" />
+      <PackageReference Include="Soenneker.GitHub.ClientUtil" Version="11.0.858" />
+      <PackageReference Include="Soenneker.Utils.File" Version="11.0.2385" />
     </ItemGroup>
 </Project>
