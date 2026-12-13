@@ -79,7 +79,8 @@ public sealed class GitHubFileStore : IGitHubFileStore
             throw new FileNotFoundException(message);
         }
 
-        _logger.LogDebug("Successfully retrieved '{Path}'. SHA: {Sha}", path, response.ContentFile.Sha);
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug("Successfully retrieved '{Path}'. SHA: {Sha}", path, response.ContentFile.Sha);
         return response.ContentFile;
     }
 
@@ -101,7 +102,8 @@ public sealed class GitHubFileStore : IGitHubFileStore
         }
 
         string result = bytes.ToStr();
-        _logger.LogDebug("Read {Length} bytes from '{Path}'.", bytes.Length, path);
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug("Read {Length} bytes from '{Path}'.", bytes.Length, path);
         return result;
     }
 
@@ -138,12 +140,14 @@ public sealed class GitHubFileStore : IGitHubFileStore
         if (contentFile.Encoding?.ToLowerInvariantFast() == "base64")
         {
             data = contentFile.Content.ToBytesFromBase64();
-            _logger.LogDebug("Decoded base64 content for '{Path}', resulting in {Length} bytes.", path, data.Length);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Decoded base64 content for '{Path}', resulting in {Length} bytes.", path, data.Length);
         }
         else
         {
             data = contentFile.Content.ToBytes();
-            _logger.LogDebug("Converted content for '{Path}' to bytes, length {Length}.", path, data.Length);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Converted content for '{Path}' to bytes, length {Length}.", path, data.Length);
         }
 
         return data;
@@ -252,7 +256,8 @@ public sealed class GitHubFileStore : IGitHubFileStore
             ContentFile existing = await Get(owner, repo, path, branch, cancellationToken)
                 .NoSync();
             requestBody.Sha = existing.Sha;
-            _logger.LogDebug("Existing file '{Path}' found. Using SHA '{Sha}' for update.", path, existing.Sha);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Existing file '{Path}' found. Using SHA '{Sha}' for update.", path, existing.Sha);
         }
         catch (FileNotFoundException)
         {
@@ -276,7 +281,8 @@ public sealed class GitHubFileStore : IGitHubFileStore
 
         if (commit != null)
         {
-            _logger.LogDebug("Write to '{Path}' succeeded. Commit SHA: {Sha}", path, commit.Commit?.Sha);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Write to '{Path}' succeeded. Commit SHA: {Sha}", path, commit.Commit?.Sha);
         }
         else
         {
@@ -334,7 +340,8 @@ public sealed class GitHubFileStore : IGitHubFileStore
                 if (commit != null)
                 {
                     commits.Add(commit);
-                    _logger.LogDebug("Successfully wrote '{GitHubPath}'. Commit SHA: {Sha}", gitHubPath, commit.Commit?.Sha);
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                        _logger.LogDebug("Successfully wrote '{GitHubPath}'. Commit SHA: {Sha}", gitHubPath, commit.Commit?.Sha);
                 }
             }
             catch (Exception ex) when (!(ex is BasicError))
@@ -408,7 +415,8 @@ public sealed class GitHubFileStore : IGitHubFileStore
 
         if (commit != null)
         {
-            _logger.LogDebug("Deleted '{Path}'. Commit SHA: {Sha}", path, commit.Commit?.Sha);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Deleted '{Path}'. Commit SHA: {Sha}", path, commit.Commit?.Sha);
         }
         else
         {
@@ -476,7 +484,8 @@ public sealed class GitHubFileStore : IGitHubFileStore
 
         ContentDirectoryItem[] items = response.ContentDirectoryItem.ToArray();
 
-        _logger.LogDebug("Found {Count} items in '{Path}'.", items.Length, path);
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug("Found {Count} items in '{Path}'.", items.Length, path);
         return items;
     }
 
@@ -524,7 +533,8 @@ public sealed class GitHubFileStore : IGitHubFileStore
         {
             FileCommit? commit = await WriteBytes(owner, repo, destPath, content, message, branch, authorName, authorEmail, cancellationToken)
                 .NoSync();
-            _logger.LogDebug("Copied '{SourcePath}' to '{DestPath}'. Commit SHA: {Sha}", sourcePath, destPath, commit?.Commit?.Sha);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Copied '{SourcePath}' to '{DestPath}'. Commit SHA: {Sha}", sourcePath, destPath, commit?.Commit?.Sha);
             return commit;
         }
         catch (Exception ex)
@@ -557,7 +567,8 @@ public sealed class GitHubFileStore : IGitHubFileStore
         {
             FileCommit? deleteCommit = await Delete(owner, repo, sourcePath, message, branch, authorName, authorEmail, cancellationToken)
                 .NoSync();
-            _logger.LogDebug("Deleted original file '{SourcePath}' after move. Commit SHA: {Sha}", sourcePath, deleteCommit?.Commit?.Sha);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Deleted original file '{SourcePath}' after move. Commit SHA: {Sha}", sourcePath, deleteCommit?.Commit?.Sha);
         }
         catch (Exception ex)
         {
@@ -626,7 +637,8 @@ public sealed class GitHubFileStore : IGitHubFileStore
                 if (commit != null)
                 {
                     commits.Add(commit);
-                    _logger.LogDebug("Deleted file '{Path}'. Commit SHA: {Sha}", itemPath, commit.Commit?.Sha);
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                        _logger.LogDebug("Deleted file '{Path}'. Commit SHA: {Sha}", itemPath, commit.Commit?.Sha);
                 }
             }
             catch (Exception ex)
