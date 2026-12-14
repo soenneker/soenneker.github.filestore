@@ -428,7 +428,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
 
     public async ValueTask<ContentFile[]> List(string owner, string repo, string path, CancellationToken cancellationToken = default)
     {
-        ContentDirectoryItem[] directoryItems = await ListItems(owner, repo, path, null, cancellationToken).NoSync();
+        List<ContentDirectoryItem> directoryItems = await ListItems(owner, repo, path, null, cancellationToken).NoSync();
 
         return directoryItems.Select(item => new ContentFile
                              {
@@ -442,7 +442,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
                              .ToArray();
     }
 
-    private async ValueTask<ContentDirectoryItem[]> ListItems(string owner, string repo, string path, string? branch,
+    private async ValueTask<List<ContentDirectoryItem>> ListItems(string owner, string repo, string path, string? branch,
         CancellationToken cancellationToken)
     {
         path = path.TrimStart('/');
@@ -482,10 +482,10 @@ public sealed class GitHubFileStore : IGitHubFileStore
             throw new InvalidOperationException(message);
         }
 
-        ContentDirectoryItem[] items = response.ContentDirectoryItem.ToArray();
+        List<ContentDirectoryItem> items = response.ContentDirectoryItem;
 
         if (_logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("Found {Count} items in '{Path}'.", items.Length, path);
+            _logger.LogDebug("Found {Count} items in '{Path}'.", items.Count, path);
         return items;
     }
 
@@ -601,7 +601,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
         path = path.TrimStart('/');
         _logger.LogInformation("Deleting directory '{Path}' and its contents from '{Owner}/{Repo}' on branch '{Branch}'.", path, owner, repo, branch);
 
-        ContentDirectoryItem[] contents;
+        List<ContentDirectoryItem> contents;
         try
         {
             contents = await ListItems(owner, repo, path, branch, cancellationToken)
