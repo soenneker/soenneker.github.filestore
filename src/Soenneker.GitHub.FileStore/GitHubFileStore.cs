@@ -1,6 +1,10 @@
+using System.Buffers;
+using System.Buffers.Text;
+using System.Text;
+using Microsoft.Kiota.Abstractions;
+using Soenneker.GitHub.OpenApiClient.Repos.Item.Item.Contents.Item;
 using Microsoft.Extensions.Logging;
 using Microsoft.Kiota.Abstractions.Serialization;
-using Soenneker.Extensions.Arrays.Bytes;
 using Soenneker.Extensions.String;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
@@ -12,7 +16,6 @@ using Soenneker.Utils.File.Abstract;
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -39,7 +42,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
     private async ValueTask<ContentFile> Get(string owner, string repo, string path, string? branch, CancellationToken cancellationToken)
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Getting file '{Path}' from '{Owner}/{Repo}'.", path, owner, repo);
+        GitHubFileStoreLog.Get(_logger, path, owner, repo, null);
 
         GitHubOpenApiClient client;
         try
@@ -53,17 +56,25 @@ public sealed class GitHubFileStore : IGitHubFileStore
             throw;
         }
 
+        return (await GetContent(client.Repos[owner][repo].Contents[path], path, branch, true, cancellationToken).NoSync())!;
+    }
+
+    private static Action<RequestConfiguration<WithPathItemRequestBuilder.WithPathItemRequestBuilderGetQueryParameters>>
+        SelectBranch(string branch) => config => config.QueryParameters.Ref = branch;
+
+    private async ValueTask<ContentFile?> GetContent(WithPathItemRequestBuilder endpoint, string path, string? branch, bool required,
+        CancellationToken cancellationToken)
+    {
         ReposGetContent200Response? response;
         try
         {
-            response = await client.Repos[owner][repo]
-                                   .Contents[path]
-                                   .GetAsync(requestConfiguration: requestConfiguration => requestConfiguration.QueryParameters.Ref = branch,
-                                       cancellationToken: cancellationToken)
-                                   .NoSync();
+            response = await endpoint.GetAsync(branch is null ? null : SelectBranch(branch), cancellationToken).NoSync();
         }
         catch (BasicError ex) when (ex.ResponseStatusCode == 404)
         {
+            if (!required)
+                return null;
+
             throw new FileNotFoundException($"File not found: {path}", ex);
         }
         catch (Exception ex)
@@ -74,53 +85,85 @@ public sealed class GitHubFileStore : IGitHubFileStore
 
         if (response?.ContentFile == null)
         {
+            if (!required)
+                return null;
+
             var message = $"File not found: {path}";
             _logger.LogWarning(message);
             throw new FileNotFoundException(message);
         }
 
         if (_logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("Successfully retrieved '{Path}'. SHA: {Sha}", path, response.ContentFile.Sha);
+            GitHubFileStoreLog.Retrieved(_logger, path, response.ContentFile.Sha, null);
         return response.ContentFile;
     }
 
     public async ValueTask<string> Read(string owner, string repo, string path, CancellationToken cancellationToken = default)
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Reading file '{Path}' as string from '{Owner}/{Repo}'.", path, owner, repo);
+        GitHubFileStoreLog.ReadBytes(_logger, path, owner, repo, null);
 
-        byte[] bytes;
         try
         {
-            bytes = await ReadToBytes(owner, repo, path, cancellationToken)
-                .NoSync();
+            ContentFile file = await Get(owner, repo, path, cancellationToken).NoSync();
+            string content = RequireContent(file, path);
+            if (!IsBase64(file))
+                return content;
+
+            return DecodeBase64(content, path, reencode: false);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to read file '{Path}' to bytes.", path);
             throw;
         }
-
-        string result = bytes.ToStr();
-        if (_logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("Read {Length} bytes from '{Path}'.", bytes.Length, path);
-        return result;
     }
 
-    public ValueTask<byte[]> ReadToBytes(string owner, string repo, string path, CancellationToken cancellationToken = default)
+    private string DecodeBase64(string content, string path, bool reencode)
     {
-        return ReadToBytes(owner, repo, path, null, cancellationToken);
+        int capacity = content.Length / 4 * 3;
+        byte[]? rented = null;
+        Span<byte> decoded = capacity <= 1024 ? stackalloc byte[capacity] : (rented = ArrayPool<byte>.Shared.Rent(capacity));
+        try
+        {
+            if (!Convert.TryFromBase64String(content, decoded, out int written))
+                throw new FormatException("The file content is not valid Base64.");
+
+            if (_logger.IsEnabled(LogLevel.Debug))
+                GitHubFileStoreLog.BytesRead(_logger, written, path, null);
+            return reencode ? Convert.ToBase64String(decoded[..written]) : Encoding.UTF8.GetString(decoded[..written]);
+        }
+        finally
+        {
+            if (rented != null)
+            {
+                decoded[..capacity].Clear();
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
     }
 
-    private async ValueTask<byte[]> ReadToBytes(string owner, string repo, string path, string? branch, CancellationToken cancellationToken)
+    private static bool IsBase64(ContentFile file) => string.Equals(file.Encoding, "base64", StringComparison.OrdinalIgnoreCase);
+
+    private string RequireContent(ContentFile file, string path)
+    {
+        if (file.Content is { } content)
+            return content;
+
+        var message = $"File not found: {path}";
+        _logger.LogWarning(message);
+        throw new FileNotFoundException(message);
+    }
+
+    public async ValueTask<byte[]> ReadToBytes(string owner, string repo, string path, CancellationToken cancellationToken = default)
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Reading file '{Path}' as bytes from '{Owner}/{Repo}'.", path, owner, repo);
+        GitHubFileStoreLog.ReadText(_logger, path, owner, repo, null);
 
         ContentFile contentFile;
         try
         {
-            contentFile = await Get(owner, repo, path, branch, cancellationToken)
+            contentFile = await Get(owner, repo, path, cancellationToken)
                 .NoSync();
         }
         catch (Exception ex)
@@ -129,25 +172,19 @@ public sealed class GitHubFileStore : IGitHubFileStore
             throw;
         }
 
-        if (contentFile.Content == null)
-        {
-            var message = $"File not found: {path}";
-            _logger.LogWarning(message);
-            throw new FileNotFoundException(message);
-        }
-
+        string content = RequireContent(contentFile, path);
         byte[] data;
-        if (contentFile.Encoding?.ToLowerInvariantFast() == "base64")
+        if (IsBase64(contentFile))
         {
-            data = contentFile.Content.ToBytesFromBase64();
+            data = content.ToBytesFromBase64();
             if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("Decoded base64 content for '{Path}', resulting in {Length} bytes.", path, data.Length);
+                GitHubFileStoreLog.Decoded(_logger, path, data.Length, null);
         }
         else
         {
-            data = contentFile.Content.ToBytes();
+            data = content.ToBytes();
             if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("Converted content for '{Path}' to bytes, length {Length}.", path, data.Length);
+                GitHubFileStoreLog.Converted(_logger, path, data.Length, null);
         }
 
         return data;
@@ -156,7 +193,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
     public async ValueTask ReadToFile(string owner, string repo, string path, string filePath, CancellationToken cancellationToken = default)
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Reading '{Path}' from '{Owner}/{Repo}' and writing to local path '{FilePath}'.", path, owner, repo, filePath);
+        GitHubFileStoreLog.Download(_logger, path, owner, repo, filePath, null);
 
         byte[] fileBytes;
         try
@@ -182,17 +219,16 @@ public sealed class GitHubFileStore : IGitHubFileStore
         }
 
         if (_logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("Successfully wrote '{Path}' to '{FilePath}'.", path, filePath);
+            GitHubFileStoreLog.Downloaded(_logger, path, filePath, null);
     }
 
     public async ValueTask<FileCommit?> Write(string owner, string repo, string path, string content, string? message = null, string branch = "main",
         string? authorName = null, string? authorEmail = null, CancellationToken cancellationToken = default)
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Writing string content to '{Path}' in '{Owner}/{Repo}' on branch '{Branch}'.", path, owner, repo, branch);
+        GitHubFileStoreLog.WriteText(_logger, path, owner, repo, branch, null);
 
-        byte[] bytes = content.ToBytes();
-        return await WriteBytes(owner, repo, path, bytes, message, branch, authorName, authorEmail, cancellationToken)
+        return await WriteCore(owner, repo, path, null, (content ?? string.Empty).ToBase64(), message, branch, authorName, authorEmail, cancellationToken)
             .NoSync();
     }
 
@@ -200,8 +236,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
         string? authorName = null, string? authorEmail = null, CancellationToken cancellationToken = default)
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Reading local file '{LocalFilePath}' and writing to '{Path}' in '{Owner}/{Repo}' on branch '{Branch}'.", filePath, path, owner,
-            repo, branch);
+        GitHubFileStoreLog.Upload(_logger, filePath, path, owner, repo, branch, null);
 
         byte[] fileBytes;
         try
@@ -219,11 +254,15 @@ public sealed class GitHubFileStore : IGitHubFileStore
             .NoSync();
     }
 
-    public async ValueTask<FileCommit?> WriteBytes(string owner, string repo, string path, byte[] content, string? message = null, string branch = "main",
-        string? authorName = null, string? authorEmail = null, CancellationToken cancellationToken = default)
+    public ValueTask<FileCommit?> WriteBytes(string owner, string repo, string path, byte[] content, string? message = null, string branch = "main",
+        string? authorName = null, string? authorEmail = null, CancellationToken cancellationToken = default) =>
+        WriteCore(owner, repo, path, content, null, message, branch, authorName, authorEmail, cancellationToken);
+
+    private async ValueTask<FileCommit?> WriteCore(string owner, string repo, string path, byte[]? bytes, string? base64, string? message,
+        string branch, string? authorName, string? authorEmail, CancellationToken cancellationToken)
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Writing binary content to '{Path}' in '{Owner}/{Repo}' on branch '{Branch}'.", path, owner, repo, branch);
+        GitHubFileStoreLog.WriteBytes(_logger, path, owner, repo, branch, null);
 
         GitHubOpenApiClient client;
         try
@@ -240,7 +279,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
         var requestBody = new ReposCreateOrUpdateFileContentsRequest
         {
             Message = message ?? GetDefaultMessage("Write", path),
-            Content = Convert.ToBase64String(content),
+            Content = base64 ?? Convert.ToBase64String(bytes!),
             Branch = branch,
             Author = authorName != null && authorEmail != null
                 ? new ReposCreateOrUpdateFileContentsRequestAuthor
@@ -251,26 +290,24 @@ public sealed class GitHubFileStore : IGitHubFileStore
                 : null
         };
 
-        try
+        var endpoint = client.Repos[owner][repo].Contents[path];
+        ContentFile? existing = await GetContent(endpoint, path, branch, false, cancellationToken).NoSync();
+        if (existing != null)
         {
-            ContentFile existing = await Get(owner, repo, path, branch, cancellationToken)
-                .NoSync();
             requestBody.Sha = existing.Sha;
             if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("Existing file '{Path}' found. Using SHA '{Sha}' for update.", path, existing.Sha);
+                GitHubFileStoreLog.Existing(_logger, path, existing.Sha, null);
         }
-        catch (FileNotFoundException)
+        else
         {
             if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("No existing file at '{Path}'; creating new.", path);
+                GitHubFileStoreLog.Missing(_logger, path, null);
         }
 
         FileCommit? commit;
         try
         {
-            commit = await client.Repos[owner][repo]
-                                 .Contents[path]
-                                 .PutAsync(requestBody, cancellationToken: cancellationToken)
+            commit = await endpoint.PutAsync(requestBody, cancellationToken: cancellationToken)
                                  .NoSync();
         }
         catch (Exception ex) when (!(ex is BasicError))
@@ -282,7 +319,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
         if (commit != null)
         {
             if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("Write to '{Path}' succeeded. Commit SHA: {Sha}", path, commit.Commit?.Sha);
+                GitHubFileStoreLog.Written(_logger, path, commit.Commit?.Sha, null);
         }
         else
         {
@@ -296,8 +333,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
         string branch = "main", string? authorName = null, string? authorEmail = null, CancellationToken cancellationToken = default)
     {
         rootPath = rootPath.TrimStart('/');
-        _logger.LogInformation("Writing directory '{LocalDirectory}' to '{RootPath}' in '{Owner}/{Repo}' on branch '{Branch}'.", localDirPath, rootPath, owner,
-            repo, branch);
+        GitHubFileStoreLog.WriteDirectory(_logger, localDirPath, rootPath, owner, repo, branch, null);
 
         IEnumerable<string> filePaths;
         try
@@ -311,15 +347,16 @@ public sealed class GitHubFileStore : IGitHubFileStore
         }
 
         var commits = new List<FileCommit>();
+        string prefix = rootPath.TrimEnd('/') + "/";
 
         foreach (string filePath in filePaths)
         {
             string relativePath = Path.GetRelativePath(localDirPath, filePath)
                                       .Replace('\\', '/');
-            var gitHubPath = $"{rootPath.TrimEnd('/')}/{relativePath}";
+            string gitHubPath = prefix + relativePath;
 
             if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("Processing file '{LocalFilePath}', mapping to '{GitHubPath}'.", filePath, gitHubPath);
+                GitHubFileStoreLog.ProcessFile(_logger, filePath, gitHubPath, null);
 
             byte[] content;
             try
@@ -341,7 +378,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
                 {
                     commits.Add(commit);
                     if (_logger.IsEnabled(LogLevel.Debug))
-                        _logger.LogDebug("Successfully wrote '{GitHubPath}'. Commit SHA: {Sha}", gitHubPath, commit.Commit?.Sha);
+                        GitHubFileStoreLog.FileWritten(_logger, gitHubPath, commit.Commit?.Sha, null);
                 }
             }
             catch (Exception ex) when (!(ex is BasicError))
@@ -351,41 +388,19 @@ public sealed class GitHubFileStore : IGitHubFileStore
             }
         }
 
-        _logger.LogInformation("Completed writing directory. Total commits: {Count}", commits.Count);
+        GitHubFileStoreLog.DirectoryWritten(_logger, commits.Count, null);
         return commits;
     }
 
-    public async ValueTask<FileCommit?> Delete(string owner, string repo, string path, string? message = null, string branch = "main",
-        string? authorName = null, string? authorEmail = null, CancellationToken cancellationToken = default)
+    public ValueTask<FileCommit?> Delete(string owner, string repo, string path, string? message = null, string branch = "main",
+        string? authorName = null, string? authorEmail = null, CancellationToken cancellationToken = default) =>
+        DeleteCore(owner, repo, path, message, branch, authorName, authorEmail, null, cancellationToken);
+
+    private async ValueTask<FileCommit?> DeleteCore(string owner, string repo, string path, string? message, string branch,
+        string? authorName, string? authorEmail, string? sourceSha, CancellationToken cancellationToken)
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Deleting file '{Path}' from '{Owner}/{Repo}' on branch '{Branch}'.", path, owner, repo, branch);
-
-        ContentFile existingFile;
-        try
-        {
-            existingFile = await Get(owner, repo, path, branch, cancellationToken)
-                .NoSync();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to retrieve existing file '{Path}' for deletion.", path);
-            throw;
-        }
-
-        var requestBody = new ReposDeleteFileRequest
-        {
-            Message = message ?? GetDefaultMessage("Delete", path),
-            Sha = existingFile.Sha,
-            Branch = branch,
-            Author = authorName != null && authorEmail != null
-                ? new ReposDeleteFileRequestAuthor
-                {
-                    Name = authorName,
-                    Email = authorEmail
-                }
-                : null
-        };
+        GitHubFileStoreLog.Delete(_logger, path, owner, repo, branch, null);
 
         GitHubOpenApiClient client;
         try
@@ -399,12 +414,31 @@ public sealed class GitHubFileStore : IGitHubFileStore
             throw;
         }
 
+        var endpoint = client.Repos[owner][repo].Contents[path];
+        if (sourceSha == null)
+        {
+            ContentFile? file = await GetContent(endpoint, path, branch, true, cancellationToken).NoSync();
+            sourceSha = file!.Sha;
+        }
+
+        var requestBody = new ReposDeleteFileRequest
+        {
+            Message = message ?? GetDefaultMessage("Delete", path),
+            Sha = sourceSha,
+            Branch = branch,
+            Author = authorName != null && authorEmail != null
+                ? new ReposDeleteFileRequestAuthor
+                {
+                    Name = authorName,
+                    Email = authorEmail
+                }
+                : null
+        };
+
         FileCommit? commit;
         try
         {
-            commit = await client.Repos[owner][repo]
-                                 .Contents[path]
-                                 .DeleteAsync(requestBody, cancellationToken: cancellationToken)
+            commit = await endpoint.DeleteAsync(requestBody, cancellationToken: cancellationToken)
                                  .NoSync();
         }
         catch (Exception ex)
@@ -416,7 +450,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
         if (commit != null)
         {
             if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("Deleted '{Path}'. Commit SHA: {Sha}", path, commit.Commit?.Sha);
+                GitHubFileStoreLog.Deleted(_logger, path, commit.Commit?.Sha, null);
         }
         else
         {
@@ -430,23 +464,32 @@ public sealed class GitHubFileStore : IGitHubFileStore
     {
         List<ContentDirectoryItem> directoryItems = await ListItems(owner, repo, path, null, cancellationToken).NoSync();
 
-        return directoryItems.Select(item => new ContentFile
-                             {
-                                 Name = GetDirectoryItemValue(item, "name") as string,
-                                 Path = GetDirectoryItemValue(item, "path") as string,
-                                 Sha = GetDirectoryItemValue(item, "sha") as string,
-                                 Size = GetDirectoryItemValue(item, "size") is { } size ? Convert.ToInt32(size) : null,
-                                 Type = FileType.File,
-                                 Url = GetDirectoryItemValue(item, "url") as string
-                             })
-                             .ToArray();
+        if (directoryItems.Count == 0)
+            return [];
+
+        var files = new ContentFile[directoryItems.Count];
+        for (int i = 0; i < files.Length; i++)
+        {
+            ContentDirectoryItem item = directoryItems[i];
+            files[i] = new ContentFile
+            {
+                Name = GetDirectoryItemValue(item, "name") as string,
+                Path = GetDirectoryItemValue(item, "path") as string,
+                Sha = GetDirectoryItemValue(item, "sha") as string,
+                Size = GetDirectoryItemValue(item, "size") is { } size ? Convert.ToInt32(size) : null,
+                Type = FileType.File,
+                Url = GetDirectoryItemValue(item, "url") as string
+            };
+        }
+
+        return files;
     }
 
     private async ValueTask<List<ContentDirectoryItem>> ListItems(string owner, string repo, string path, string? branch,
         CancellationToken cancellationToken)
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Listing contents of directory '{Path}' in '{Owner}/{Repo}'.", path, owner, repo);
+        GitHubFileStoreLog.List(_logger, path, owner, repo, null);
 
         GitHubOpenApiClient client;
         try
@@ -465,7 +508,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
         {
             response = await client.Repos[owner][repo]
                                    .Contents[path]
-                                   .GetAsync(requestConfiguration: requestConfiguration => requestConfiguration.QueryParameters.Ref = branch,
+                                   .GetAsync(requestConfiguration: branch is null ? null : SelectBranch(branch),
                                        cancellationToken: cancellationToken)
                                    .NoSync();
         }
@@ -485,27 +528,33 @@ public sealed class GitHubFileStore : IGitHubFileStore
         List<ContentDirectoryItem> items = response.ContentDirectoryItem;
 
         if (_logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("Found {Count} items in '{Path}'.", items.Count, path);
+            GitHubFileStoreLog.Listed(_logger, items.Count, path, null);
         return items;
     }
 
     public async ValueTask<bool> Exists(string owner, string repo, string path, CancellationToken cancellationToken = default)
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Checking existence of '{Path}' in '{Owner}/{Repo}'.", path, owner, repo);
+        GitHubFileStoreLog.CheckExists(_logger, path, owner, repo, null);
 
         try
         {
-            await Get(owner, repo, path, cancellationToken)
-                .NoSync();
+            GitHubOpenApiClient client = await _clientUtil.Get(cancellationToken).NoSync();
+            if (await GetContent(client.Repos[owner][repo].Contents[path], path, null, false, cancellationToken).NoSync() is null)
+            {
+                if (_logger.IsEnabled(LogLevel.Debug))
+                    GitHubFileStoreLog.DoesNotExist(_logger, path, owner, repo, null);
+                return false;
+            }
+
             if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("'{Path}' exists in '{Owner}/{Repo}'.", path, owner, repo);
+                GitHubFileStoreLog.Exists(_logger, path, owner, repo, null);
             return true;
         }
         catch (FileNotFoundException)
         {
             if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("'{Path}' does not exist in '{Owner}/{Repo}'.", path, owner, repo);
+                GitHubFileStoreLog.DoesNotExist(_logger, path, owner, repo, null);
             return false;
         }
     }
@@ -513,15 +562,25 @@ public sealed class GitHubFileStore : IGitHubFileStore
     public async ValueTask<FileCommit?> Copy(string owner, string repo, string sourcePath, string destPath, string? message = null, string branch = "main",
         string? authorName = null, string? authorEmail = null, CancellationToken cancellationToken = default)
     {
+        var result = await CopyCore(owner, repo, sourcePath, destPath, message, branch, authorName, authorEmail, cancellationToken).NoSync();
+        return result.Commit;
+    }
+
+    private async ValueTask<(FileCommit? Commit, string? SourceSha)> CopyCore(string owner, string repo, string sourcePath, string destPath,
+        string? message, string branch, string? authorName, string? authorEmail, CancellationToken cancellationToken)
+    {
         sourcePath = sourcePath.TrimStart('/');
         destPath = destPath.TrimStart('/');
-        _logger.LogInformation("Copying file from '{SourcePath}' to '{DestPath}' in '{Owner}/{Repo}'.", sourcePath, destPath, owner, repo);
+        GitHubFileStoreLog.Copy(_logger, sourcePath, destPath, owner, repo, null);
 
-        byte[] content;
+        string encoded;
+        string? sourceSha;
         try
         {
-            content = await ReadToBytes(owner, repo, sourcePath, branch, cancellationToken)
-                .NoSync();
+            ContentFile source = await Get(owner, repo, sourcePath, branch, cancellationToken).NoSync();
+            sourceSha = source.Sha;
+            string content = RequireContent(source, sourcePath);
+            encoded = IsBase64(source) ? NormalizeBase64(content, sourcePath) : content.ToBase64();
         }
         catch (Exception ex)
         {
@@ -531,11 +590,11 @@ public sealed class GitHubFileStore : IGitHubFileStore
 
         try
         {
-            FileCommit? commit = await WriteBytes(owner, repo, destPath, content, message, branch, authorName, authorEmail, cancellationToken)
+            FileCommit? commit = await WriteCore(owner, repo, destPath, null, encoded, message, branch, authorName, authorEmail, cancellationToken)
                 .NoSync();
             if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("Copied '{SourcePath}' to '{DestPath}'. Commit SHA: {Sha}", sourcePath, destPath, commit?.Commit?.Sha);
-            return commit;
+                GitHubFileStoreLog.Copied(_logger, sourcePath, destPath, commit?.Commit?.Sha, null);
+            return (commit, sourceSha);
         }
         catch (Exception ex)
         {
@@ -544,17 +603,28 @@ public sealed class GitHubFileStore : IGitHubFileStore
         }
     }
 
+    private string NormalizeBase64(string content, string path)
+    {
+        // GitHub wraps Base64 lines. Only reuse the original string if already canonical.
+        if (content.AsSpan().IndexOfAny('\r', '\n', ' ') < 0 && !content.Contains('\t') && Base64.IsValid(content))
+            return content;
+
+        return DecodeBase64(content, path, reencode: true);
+    }
+
     public async ValueTask<FileCommit?> Move(string owner, string repo, string sourcePath, string destPath, string? message = null, string branch = "main",
         string? authorName = null, string? authorEmail = null, CancellationToken cancellationToken = default)
     {
         sourcePath = sourcePath.TrimStart('/');
         destPath = destPath.TrimStart('/');
-        _logger.LogInformation("Moving file from '{SourcePath}' to '{DestPath}' in '{Owner}/{Repo}'.", sourcePath, destPath, owner, repo);
+        GitHubFileStoreLog.Move(_logger, sourcePath, destPath, owner, repo, null);
 
         FileCommit? copyCommit;
+        string? sourceSha;
         try
         {
-            copyCommit = await Copy(owner, repo, sourcePath, destPath, message, branch, authorName, authorEmail, cancellationToken)
+            // Delete only the version that was copied, even if the source changes during the write.
+            (copyCommit, sourceSha) = await CopyCore(owner, repo, sourcePath, destPath, message, branch, authorName, authorEmail, cancellationToken)
                 .NoSync();
         }
         catch (Exception ex)
@@ -565,10 +635,10 @@ public sealed class GitHubFileStore : IGitHubFileStore
 
         try
         {
-            FileCommit? deleteCommit = await Delete(owner, repo, sourcePath, message, branch, authorName, authorEmail, cancellationToken)
+            FileCommit? deleteCommit = await DeleteCore(owner, repo, sourcePath, message, branch, authorName, authorEmail, sourceSha, cancellationToken)
                 .NoSync();
             if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("Deleted original file '{SourcePath}' after move. Commit SHA: {Sha}", sourcePath, deleteCommit?.Commit?.Sha);
+                GitHubFileStoreLog.SourceDeleted(_logger, sourcePath, deleteCommit?.Commit?.Sha, null);
         }
         catch (Exception ex)
         {
@@ -582,7 +652,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
     public ValueTask<ContentFile> GetMetadata(string owner, string repo, string path, CancellationToken cancellationToken = default)
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Getting metadata for '{Path}' in '{Owner}/{Repo}'.", path, owner, repo);
+        GitHubFileStoreLog.GetMetadata(_logger, path, owner, repo, null);
         // This is simply an alias of Get, reserved for future metadata-only implementations.
         return Get(owner, repo, path, cancellationToken);
     }
@@ -590,7 +660,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
     public string GetRawDownloadUrl(string owner, string repo, string path, string branch = "main")
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Generating raw download URL for '{Path}' in '{Owner}/{Repo}' on branch '{Branch}'.", path, owner, repo, branch);
+        GitHubFileStoreLog.GetUrl(_logger, path, owner, repo, branch, null);
         // Format: https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}
         return $"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}";
     }
@@ -599,7 +669,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
         string? authorName = null, string? authorEmail = null, CancellationToken cancellationToken = default)
     {
         path = path.TrimStart('/');
-        _logger.LogInformation("Deleting directory '{Path}' and its contents from '{Owner}/{Repo}' on branch '{Branch}'.", path, owner, repo, branch);
+        GitHubFileStoreLog.DeleteDirectory(_logger, path, owner, repo, branch, null);
 
         List<ContentDirectoryItem> contents;
         try
@@ -638,7 +708,7 @@ public sealed class GitHubFileStore : IGitHubFileStore
                 {
                     commits.Add(commit);
                     if (_logger.IsEnabled(LogLevel.Debug))
-                        _logger.LogDebug("Deleted file '{Path}'. Commit SHA: {Sha}", itemPath, commit.Commit?.Sha);
+                        GitHubFileStoreLog.FileDeleted(_logger, itemPath, commit.Commit?.Sha, null);
                 }
             }
             catch (Exception ex)
@@ -648,14 +718,14 @@ public sealed class GitHubFileStore : IGitHubFileStore
             }
         }
 
-        _logger.LogInformation("Completed deleting directory '{Path}'. Total commits: {Count}", path, commits.Count);
+        GitHubFileStoreLog.DirectoryDeleted(_logger, path, commits.Count, null);
         return commits;
     }
 
     public async ValueTask<IReadOnlyList<FileCommit>> DeleteRepositoryContents(string owner, string repo, string? message = null, string branch = "main",
         string? authorName = null, string? authorEmail = null, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Deleting all contents from repository '{Owner}/{Repo}' on branch '{Branch}'.", owner, repo, branch);
+        GitHubFileStoreLog.DeleteContents(_logger, owner, repo, branch, null);
 
         try
         {
